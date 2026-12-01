@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
  private var trackGeneration=-1
  private fun trackObjects(objects:List<Pair<RectF,String>>,now:Long,gen:Int):List<Pair<RectF,String>> {
  if(trackGeneration!=gen){tracks=emptyList();trackGeneration=gen}
- val available=tracks.filter{now-it.time<1000}.toMutableList()
+ val available=tracks.filter{now-it.time<1800}.toMutableList()
  val updated=mutableListOf<Track>()
  val result=objects.map{(rect,label)->
  val kind=label.substringBeforeLast(" ")
@@ -77,11 +77,17 @@ class MainActivity : ComponentActivity() {
  val id=match?.id ?: nextId++
  updated.add(Track(id,kind,RectF(rect),now))
  val caption=if(showConfidence)label else kind
- rect to (if(trackingEnabled) "$caption #$id" else caption)
+ val motion=if(motionEnabled && match!=null && now-match.time<800 && kind in setOf("car","truck","bus","motorcycle","bicycle")){
+ val ratio=rect.width()*rect.height()/(match.rect.width()*match.rect.height()).coerceAtLeast(1f)
+ when {ratio>1.25f -> " • growing";ratio<0.8f -> " • shrinking";else -> ""}
+ }else ""
+ rect to ((if(trackingEnabled) "$caption #$id" else caption)+motion)
  }
  tracks=updated+available
  return result
  }
+ private var quality=Quality.HD
+ @Volatile private var motionEnabled=false
  private var lastFrame=0L
  @Volatile private var generation=0
  private fun settings(){
@@ -92,6 +98,14 @@ class MainActivity : ComponentActivity() {
  toggle("Road object detection",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
 
  toggle("Object tracking IDs",trackingEnabled){trackingEnabled=it;generation++}
+ toggle("Image size trend (not distance)",motionEnabled){motionEnabled=it;generation++}
+ panel.addView(Button(this).apply {text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p";setOnClickListener{
+ if(recording!=null || !record.isEnabled){status.text="Stop recording before changing quality"}else{
+ quality=if(quality==Quality.FHD)Quality.HD else Quality.FHD
+ text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p"
+ generation++;overlay.boxes=emptyList();overlay.invalidate();startCamera()
+ }
+ }})
  toggle("Confidence percentages",showConfidence){showConfidence=it;generation++}
  toggle("GPS speed",gpsEnabled){gpsEnabled=it;if(it){if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED) startGps() else gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION))}else{locationManager.removeUpdates(gpsListener);speed.text="GPS off"}}
  toggle("Voice feedback (test only)",voiceEnabled){voiceEnabled=it;if(!it)tts?.stop()}
@@ -128,8 +142,8 @@ class MainActivity : ComponentActivity() {
  super.onCreate(savedInstanceState)
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
- val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.3.1 • ROAD LAB"; textSize=18f }
+ val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.4 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
@@ -165,12 +179,13 @@ class MainActivity : ComponentActivity() {
  private fun launch(uri:String) { if(recording!=null){status.text="Stop recording before opening navigation";return}; try { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(uri))) } catch(e:Exception){status.text="Navigation app unavailable"} }
  @OptIn(ExperimentalGetImage::class, TransformExperimental::class)
  private fun startCamera(){
+ record.isEnabled=false;capture=null
  val future=ProcessCameraProvider.getInstance(this)
  future.addListener({
  try {
  val provider=future.get()
  val p=Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
- val recorder=Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
+ val recorder=Recorder.Builder().setQualitySelector(QualitySelector.from(quality,FallbackStrategy.lowerQualityOrHigherThan(quality))).build()
  val video=VideoCapture.withOutput(recorder)
  provider.unbindAll()
  val analysis=ImageAnalysis.Builder().setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
@@ -186,13 +201,16 @@ class MainActivity : ComponentActivity() {
  }
  val bitmap=frame.toBitmap()
  val rotated=Bitmap.createBitmap(bitmap,0,0,bitmap.width,bitmap.height,Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())},true)
- val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=false }.getOutputTransform(frame)
+ val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=true }.getOutputTransform(frame)
+ val crop=RectF(frame.cropRect)
+ val rotation=Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())}
+ val full=RectF(0f,0f,bitmap.width.toFloat(),bitmap.height.toFloat());rotation.mapRect(full);rotation.mapRect(crop);crop.offset(-full.left,-full.top)
  val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.55f).setMaxResults(12).build()).also{roadDetector=it}
  val input=BitmapImageBuilder(rotated).build()
  val detections=try {model.detect(input).detections().mapNotNull { d ->
  val c=d.categories().maxByOrNull{it.score()} ?: return@mapNotNull null
  if(c.categoryName() !in roadLabels)return@mapNotNull null
- RectF(d.boundingBox()) to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
+ RectF(d.boundingBox()).apply{offset(-crop.left,-crop.top)} to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
  }} finally {input.close()}
  val tracked=trackObjects(detections,now,frameGeneration)
  runOnUiThread {
