@@ -86,6 +86,21 @@ class MainActivity : ComponentActivity() {
  tracks=updated+available
  return result
  }
+ private lateinit var signStatus:TextView
+ @Volatile private var signalEnabled=false
+ private fun signalCandidate(b:Bitmap,r:Rect):String {
+ val left=r.left.coerceIn(0,b.width-1);val top=r.top.coerceIn(0,b.height-1)
+ val right=r.right.coerceIn(left+1,b.width);val bottom=r.bottom.coerceIn(top+1,b.height)
+ var red=0;var yellow=0;var green=0
+ val hsv=FloatArray(3)
+ for(y in top until bottom step 2) for(x in left until right step 2){
+ Color.colorToHSV(b.getPixel(x,y),hsv)
+ if(hsv[1]<0.55f || hsv[2]<0.65f)continue
+ when {hsv[0]<15 || hsv[0]>345 -> red++;hsv[0] in 35f..65f -> yellow++;hsv[0] in 80f..165f -> green++}
+ }
+ val ranked=listOf("red" to red,"yellow" to yellow,"green" to green).sortedByDescending{it.second}
+ return if(ranked[0].second>=8 && ranked[0].second>ranked[1].second*2) ranked[0].first else "unknown"
+ }
  private var activeCamera:Camera?=null
  private var requestedZoom=1f
  private fun cameraReport():String {
@@ -118,11 +133,13 @@ class MainActivity : ComponentActivity() {
  if(zoom!=null){
  val options=listOf(0.5f,1f,3f).filter{it>=zoom.minZoomRatio && it<=zoom.maxZoomRatio}
  options.forEach { ratio -> panel.addView(Button(this).apply {text="Camera zoom "+ratio+"x";setOnClickListener{
+ if(recording!=null || !record.isEnabled){status.text="Stop recording before changing zoom";return@setOnClickListener}
  requestedZoom=ratio
  activeCamera?.cameraControl?.setZoomRatio(ratio)
  generation++
  }}) }
  }
+ toggle("Experimental signal color candidates",signalEnabled){signalEnabled=it;generation++;signStatus.text="Signs • awaiting detection"}
  toggle("Object tracking IDs",trackingEnabled){trackingEnabled=it;generation++}
  toggle("Image size trend (not distance)",motionEnabled){motionEnabled=it;generation++}
  panel.addView(Button(this).apply {text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p";setOnClickListener{
@@ -169,10 +186,12 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.5 • CAMERA LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.6 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
+ signStatus=TextView(this).apply {text="Speed limit — unknown | Signs —";textSize=16f;setTextColor(Color.rgb(255,205,100))}
+ root.addView(signStatus)
 
  preview=PreviewView(this).apply { scaleType=PreviewView.ScaleType.FILL_CENTER; implementationMode=PreviewView.ImplementationMode.COMPATIBLE }
  overlay=DetectionOverlay(this)
@@ -233,9 +252,12 @@ class MainActivity : ComponentActivity() {
  val full=RectF(0f,0f,bitmap.width.toFloat(),bitmap.height.toFloat());rotation.mapRect(full);rotation.mapRect(crop);crop.offset(-full.left,-full.top)
  val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.55f).setMaxResults(12).build()).also{roadDetector=it}
  val input=BitmapImageBuilder(rotated).build()
+ val signals=mutableListOf<String>()
  val detections=try {model.detect(input).detections().mapNotNull { d ->
  val c=d.categories().maxByOrNull{it.score()} ?: return@mapNotNull null
  if(c.categoryName() !in roadLabels)return@mapNotNull null
+ if(c.categoryName()=="stop sign")signals.add("Possible stop sign")
+ if(c.categoryName()=="traffic light" && signalEnabled)signals.add("Signal candidate: "+signalCandidate(rotated,d.boundingBox()))
  RectF(d.boundingBox()).apply{offset(-crop.left,-crop.top)} to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
  }} finally {input.close()}
  val tracked=trackObjects(detections,now,frameGeneration)
@@ -244,6 +266,7 @@ class MainActivity : ComponentActivity() {
  val target=preview.outputTransform
  overlay.boxes=if(target==null) emptyList() else tracked.map{(r,label)->CoordinateTransform(source,target).mapRect(r);r to label}
  overlay.invalidate()
+ signStatus.text="Speed limit — unknown | "+(signals.distinct().joinToString(" • ").ifEmpty{"No sign candidate"})
  vision.text="Road objects: "+detections.size+" • experimental vision only"
  }
  }
