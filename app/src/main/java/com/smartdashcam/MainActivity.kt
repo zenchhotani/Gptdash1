@@ -57,6 +57,31 @@ class MainActivity : ComponentActivity() {
  @Volatile private var sceneEnabled=false
  private var voiceEnabled=false
  private var gpsEnabled=false
+ @Volatile private var trackingEnabled=true
+ @Volatile private var showConfidence=true
+ private data class Track(val id:Int,val kind:String,val rect:RectF,val time:Long)
+ private var tracks=emptyList<Track>()
+ private var nextId=1
+ private var trackGeneration=-1
+ private fun trackObjects(objects:List<Pair<RectF,String>>,now:Long,gen:Int):List<Pair<RectF,String>> {
+ if(trackGeneration!=gen){tracks=emptyList();trackGeneration=gen}
+ val available=tracks.filter{now-it.time<1000}.toMutableList()
+ val updated=mutableListOf<Track>()
+ val result=objects.map{(rect,label)->
+ val kind=label.substringBeforeLast(" ")
+ val match=available.filter{it.kind==kind}.maxByOrNull{old->
+ val overlap=RectF(old.rect)
+ if(!overlap.intersect(rect)) 0f else overlap.width()*overlap.height()/(old.rect.width()*old.rect.height()+rect.width()*rect.height()-overlap.width()*overlap.height()).coerceAtLeast(1f)
+ }?.takeIf{old->val overlap=RectF(old.rect);overlap.intersect(rect) && overlap.width()*overlap.height()/(old.rect.width()*old.rect.height()+rect.width()*rect.height()-overlap.width()*overlap.height()).coerceAtLeast(1f)>0.25f}
+ if(match!=null)available.remove(match)
+ val id=match?.id ?: nextId++
+ updated.add(Track(id,kind,RectF(rect),now))
+ val caption=if(showConfidence)label else kind
+ rect to (if(trackingEnabled) "$caption #$id" else caption)
+ }
+ tracks=updated+available
+ return result
+ }
  private var lastFrame=0L
  @Volatile private var generation=0
  private fun settings(){
@@ -66,9 +91,11 @@ class MainActivity : ComponentActivity() {
  }
  toggle("Road object detection",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
 
+ toggle("Object tracking IDs",trackingEnabled){trackingEnabled=it;generation++}
+ toggle("Confidence percentages",showConfidence){showConfidence=it;generation++}
  toggle("GPS speed",gpsEnabled){gpsEnabled=it;if(it){if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED) startGps() else gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION))}else{locationManager.removeUpdates(gpsListener);speed.text="GPS off"}}
  toggle("Voice feedback (test only)",voiceEnabled){voiceEnabled=it;if(!it)tts?.stop()}
- panel.addView(TextView(this).apply {text="Unavailable: vehicle motion tracking, oncoming traffic, cut-ins, lane departure, distance, traffic signals and AR navigation. No automatic braking or steering."})
+ panel.addView(TextView(this).apply {text="Unavailable: reliable vehicle motion prediction, oncoming traffic, cut-ins, lane departure, distance, traffic signals and AR navigation. No automatic braking or steering."})
  android.app.AlertDialog.Builder(this).setTitle("Feature controls • configure while parked").setView(ScrollView(this).apply{addView(panel)}).setPositiveButton("Close",null).show()
  }
 
@@ -102,12 +129,12 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.3 • ROAD LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.3.1 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
 
- preview=PreviewView(this)
+ preview=PreviewView(this).apply { scaleType=PreviewView.ScaleType.FILL_CENTER; implementationMode=PreviewView.ImplementationMode.COMPATIBLE }
  overlay=DetectionOverlay(this)
  val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(this@MainActivity.overlay,FrameLayout.LayoutParams(-1,-1)) }
  root.addView(cameraFrame, LinearLayout.LayoutParams(-1,0,1f))
@@ -133,7 +160,7 @@ class MainActivity : ComponentActivity() {
 
 
 
- if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) startCamera() else preview.postDelayed({ if(!closing) permission.launch(Manifest.permission.CAMERA) },500)
+ if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) preview.post { if(!closing) startCamera() } else preview.postDelayed({ if(!closing) permission.launch(Manifest.permission.CAMERA) },500)
  }
  private fun launch(uri:String) { if(recording!=null){status.text="Stop recording before opening navigation";return}; try { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(uri))) } catch(e:Exception){status.text="Navigation app unavailable"} }
  @OptIn(ExperimentalGetImage::class, TransformExperimental::class)
@@ -167,10 +194,11 @@ class MainActivity : ComponentActivity() {
  if(c.categoryName() !in roadLabels)return@mapNotNull null
  RectF(d.boundingBox()) to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
  }} finally {input.close()}
+ val tracked=trackObjects(detections,now,frameGeneration)
  runOnUiThread {
  if(!closing && visionEnabled && generation==frameGeneration){
  val target=preview.outputTransform
- overlay.boxes=if(target==null) emptyList() else detections.map{(r,label)->CoordinateTransform(source,target).mapRect(r);r to label}
+ overlay.boxes=if(target==null) emptyList() else tracked.map{(r,label)->CoordinateTransform(source,target).mapRect(r);r to label}
  overlay.invalidate()
  vision.text="Road objects: "+detections.size+" • experimental vision only"
  }
