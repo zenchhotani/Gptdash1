@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
  if(recording!=null || !record.isEnabled){status.text="Stop recording before changing quality"}else{
  quality=if(quality==Quality.FHD)Quality.HD else Quality.FHD
  text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p"
- generation++;overlay.boxes=emptyList();overlay.invalidate();startCamera()
+ generation++;this@MainActivity.overlay.boxes=emptyList();this@MainActivity.overlay.invalidate();startCamera()
  }
  }})
  toggle("Confidence percentages",showConfidence){showConfidence=it;generation++}
