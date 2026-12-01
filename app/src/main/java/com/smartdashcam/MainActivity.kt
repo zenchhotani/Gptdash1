@@ -88,7 +88,8 @@ class MainActivity : ComponentActivity() {
  }
  private lateinit var signStatus:TextView
  @Volatile private var signalEnabled=false
- private fun signalCandidate(b:Bitmap,r:Rect):String {
+ private fun signalCandidate(b:Bitmap,rect:RectF):String {
+ val r=Rect().also { rect.roundOut(it) }
  val left=r.left.coerceIn(0,b.width-1);val top=r.top.coerceIn(0,b.height-1)
  val right=r.right.coerceIn(left+1,b.width);val bottom=r.bottom.coerceIn(top+1,b.height)
  var red=0;var yellow=0;var green=0
@@ -101,7 +102,7 @@ class MainActivity : ComponentActivity() {
  val ranked=listOf("red" to red,"yellow" to yellow,"green" to green).sortedByDescending{it.second}
  return if(ranked[0].second>=8 && ranked[0].second>ranked[1].second*2) ranked[0].first else "unknown"
  }
- private var activeCamera:Camera?=null
+ private var activeCamera:androidx.camera.core.Camera?=null
  private var requestedZoom=1f
  private fun cameraReport():String {
  val manager=getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
