@@ -209,7 +209,7 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.7.1 • ROAD LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.7.2 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=34f;setTextColor(Color.CYAN) }
  root.addView(speed)
@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
  val full=RectF(0f,0f,bitmap.width.toFloat(),bitmap.height.toFloat());rotation.mapRect(full);rotation.mapRect(crop);crop.offset(-full.left,-full.top)
  val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.35f).setMaxResults(12).build()).also{roadDetector=it}
  val input=BitmapImageBuilder(rotated).build()
+ val debugCopy=if(diagnostic) rotated.copy(Bitmap.Config.ARGB_8888,false) else null
  val signals=mutableListOf<String>()
  val detections=try {model.detect(input).detections().mapNotNull { d ->
  val c=d.categories().maxByOrNull{it.score()} ?: return@mapNotNull null
@@ -286,8 +287,8 @@ class MainActivity : ComponentActivity() {
  val tracked=trackObjects(detections,now,frameGeneration)
  runOnUiThread {
  if(!closing && visionEnabled && generation==frameGeneration){
- val target=preview.outputTransform
- overlay.debugFrame=if(diagnostic)rotated else null
+ val target=if(diagnostic)null else preview.outputTransform
+ overlay.debugFrame=if(diagnostic)debugCopy else null
  overlay.boxes=if(diagnostic)tracked else if(target==null) emptyList() else tracked.map{(r,label)->
  val mapped=RectF(r);mapped.offset(full.left,full.top)
  val inverse=Matrix();if(rotation.invert(inverse))inverse.mapRect(mapped)
@@ -337,5 +338,5 @@ class DetectionOverlay(context:Context): View(context){
  var boxes:List<Pair<RectF,String>> = emptyList()
  var debugFrame:Bitmap?=null
  private val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.CYAN; strokeWidth=4f; textSize=30f }
- override fun onDraw(canvas:Canvas){super.onDraw(canvas); val debug=debugFrame;canvas.save();if(debug!=null){canvas.drawColor(Color.BLACK);val scale=minOf(width.toFloat()/debug.width,height.toFloat()/debug.height);canvas.translate((width-debug.width*scale)/2,(height-debug.height*scale)/2);canvas.scale(scale,scale);canvas.drawBitmap(debug,0f,0f,null)}; for((rect,label) in boxes){pen.style=Paint.Style.STROKE;canvas.drawRect(rect,pen);pen.style=Paint.Style.FILL;canvas.drawText(label,rect.left, (rect.top-8).coerceAtLeast(32f),pen)};canvas.restore()}
+ override fun onDraw(canvas:Canvas){super.onDraw(canvas); val debug=debugFrame;canvas.save();if(debug!=null && !debug.isRecycled && debug.width>0 && debug.height>0){canvas.drawColor(Color.BLACK);val scale=minOf(width.toFloat()/debug.width,height.toFloat()/debug.height);canvas.translate((width-debug.width*scale)/2,(height-debug.height*scale)/2);canvas.scale(scale,scale);try{canvas.drawBitmap(debug,0f,0f,null)}catch(e:RuntimeException){debugFrame=null;boxes=emptyList()}}; for((rect,label) in boxes){pen.style=Paint.Style.STROKE;canvas.drawRect(rect,pen);pen.style=Paint.Style.FILL;canvas.drawText(label,rect.left, (rect.top-8).coerceAtLeast(32f),pen)};canvas.restore()}
 }
