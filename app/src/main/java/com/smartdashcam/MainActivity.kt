@@ -16,6 +16,17 @@ import java.util.concurrent.Executors
 import androidx.camera.core.ExperimentalGetImage
 import android.graphics.*
 import android.content.Context
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.speech.tts.TextToSpeech
+import android.view.WindowManager
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import java.util.Locale
+
 import androidx.camera.view.transform.ImageProxyTransformFactory
 import androidx.camera.view.transform.CoordinateTransform
 import androidx.camera.view.TransformExperimental
@@ -35,7 +46,24 @@ class MainActivity : ComponentActivity() {
  private val worker=Executors.newSingleThreadExecutor()
  private val detector by lazy { ObjectDetection.getClient(ObjectDetectorOptions.Builder().setDetectorMode(ObjectDetectorOptions.STREAM_MODE).enableMultipleObjects().enableClassification().build()) }
  private var lastFrame=0L
- private var closing=false
+ @Volatile private var closing=false
+ private lateinit var speed:TextView
+ private var tts:TextToSpeech?=null
+ private var speechReady=false
+ private var lastVideo:Uri?=null
+ private val labeler by lazy { ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.65f).build()) }
+ private val locationManager by lazy { getSystemService(Context.LOCATION_SERVICE) as LocationManager }
+ private val gpsListener=object:LocationListener {
+ override fun onLocationChanged(location:Location){
+ speed.text=if(location.hasSpeed()) String.format(Locale.US,"GPS  %.0f mph",location.speed*2.23694) else "GPS • speed unavailable"
+ }
+ }
+ private val gpsPermission=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ startGps() }
+ private fun startGps(){
+ if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED){speed.text="GPS • precise location not granted";return}
+ try { locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER,1000L,0f,gpsListener);speed.text="GPS • acquiring signal" } catch(e:Exception){speed.text="GPS unavailable"}
+ }
+
 
  private lateinit var status: TextView
  private lateinit var record: Button
@@ -44,9 +72,14 @@ class MainActivity : ComponentActivity() {
  private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if(it) startCamera() else status.text="Camera permission required" }
  override fun onCreate(savedInstanceState: Bundle?) {
  super.onCreate(savedInstanceState)
+ window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+ tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12) }
  status=TextView(this).apply { text="SMART DASHCAM • AI VISION LAB"; textSize=18f }
  root.addView(status)
+ speed=TextView(this).apply { text="GPS • waiting";textSize=24f;setTextColor(Color.CYAN) }
+ root.addView(speed)
+
  preview=PreviewView(this)
  overlay=DetectionOverlay(this)
  val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(overlay,FrameLayout.LayoutParams(-1,-1)) }
@@ -56,16 +89,23 @@ class MainActivity : ComponentActivity() {
 
  record=Button(this).apply { text="Start recording"; isEnabled=false; setOnClickListener { toggleRecording() } }
  root.addView(record)
- root.addView(Button(this).apply { text="Open Google Maps"; setOnClickListener { launch("geo:0,0") } })
- root.addView(Button(this).apply { text="Open Waze"; setOnClickListener { launch("https://waze.com/ul") } })
+ val nav=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+ nav.addView(Button(this).apply { text="Maps";setOnClickListener { launch("geo:0,0") } },LinearLayout.LayoutParams(0,-2,1f))
+ nav.addView(Button(this).apply { text="Waze";setOnClickListener { launch("https://waze.com/ul") } },LinearLayout.LayoutParams(0,-2,1f))
+ nav.addView(Button(this).apply { text="Playback";setOnClickListener { val uri=lastVideo; if(uri==null) status.text="Record a clip first" else try{startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))}catch(e:Exception){status.text="Open saved clip in Gallery"} } },LinearLayout.LayoutParams(0,-2,1f))
+ root.addView(nav)
+ root.addView(Button(this).apply { text="Test voice";setOnClickListener { if(speechReady) tts?.speak("Smart dashcam voice test. Experimental vision only.",TextToSpeech.QUEUE_FLUSH,null,"test") else status.text="Voice engine unavailable" } })
+
  setContentView(root)
- root.setOnApplyWindowInsetsListener { v, ins ->
- val bars=ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+ ViewCompat.setOnApplyWindowInsetsListener(root) { v, ins ->
+ val bars=ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
  v.setPadding(16+bars.left,12+bars.top,16+bars.right,12+bars.bottom); ins
  }
- root.requestApplyInsets()
+ ViewCompat.requestApplyInsets(root)
+ if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED) gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION)) else startGps()
 
- if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) startCamera() else permission.launch(Manifest.permission.CAMERA)
+
+ if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) startCamera() else preview.postDelayed({ if(!closing) permission.launch(Manifest.permission.CAMERA) },500)
  }
  private fun launch(uri:String) { if(recording!=null){status.text="Stop recording before opening navigation";return}; try { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(uri))) } catch(e:Exception){status.text="Navigation app unavailable"} }
  @OptIn(ExperimentalGetImage::class, TransformExperimental::class)
@@ -99,7 +139,13 @@ class MainActivity : ComponentActivity() {
  vision.text="Objects: "+objects.size+" • experimental, no distance or brake alerts"
  }
  }.addOnFailureListener { if(!closing){vision.text="AI detection unavailable";overlay.boxes=emptyList();overlay.invalidate()} }
+ .addOnCompleteListener {
+ if(closing){frame.close()} else try {
+ labeler.process(InputImage.fromMediaImage(media,frame.imageInfo.rotationDegrees))
+ .addOnSuccessListener { labels -> if(!closing){ val scene=labels.take(3).joinToString(", "){it.text}; vision.text=vision.text.toString()+" | Scene: "+scene } }
  .addOnCompleteListener { frame.close() }
+ } catch(e:Exception){frame.close()}
+ }
  } catch(e:Exception){frame.close()}
  }
  val group=UseCaseGroup.Builder().addUseCase(p).addUseCase(video).addUseCase(analysis)
@@ -118,12 +164,13 @@ class MainActivity : ComponentActivity() {
  recording=video.output.prepareRecording(this,output).start(ContextCompat.getMainExecutor(this)){ event ->
  when(event){
  is VideoRecordEvent.Start -> { record.text="Stop recording"; status.text="Recording • experimental AI vision" }
- is VideoRecordEvent.Finalize -> { recording=null; record.text="Start recording"; record.isEnabled=true; status.text=if(event.hasError()) "Recording failed" else "Saved to Movies/SmartDashcam" }
+ is VideoRecordEvent.Finalize -> { recording=null; record.text="Start recording"; record.isEnabled=true; if(!event.hasError()) lastVideo=event.outputResults.outputUri; status.text=if(event.hasError()) "Recording failed" else "Saved to Movies/SmartDashcam" }
  }
  }
  }
- override fun onDestroy(){closing=true; worker.shutdown(); detector.close(); super.onDestroy()}
- override fun onStop(){ recording?.stop(); recording=null; super.onStop() }
+ override fun onDestroy(){closing=true; locationManager.removeUpdates(gpsListener); tts?.shutdown(); worker.shutdown(); detector.close(); labeler.close(); super.onDestroy()}
+ override fun onStart(){super.onStart();if(::speed.isInitialized) startGps()}
+ override fun onStop(){locationManager.removeUpdates(gpsListener);recording?.stop(); recording=null; super.onStop() }
 }
 
 class DetectionOverlay(context:Context): View(context){
