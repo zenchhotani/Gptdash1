@@ -104,6 +104,12 @@ class MainActivity : ComponentActivity() {
  }
  private var activeCamera:androidx.camera.core.Camera?=null
  private var requestedZoom=1f
+ private var selectedCameraId:String?=null
+ private val prefs by lazy {getSharedPreferences("road_settings",Context.MODE_PRIVATE)}
+ private fun selectLens(id:String?){
+ if(recording!=null || !record.isEnabled){status.text="Stop recording before switching cameras";return}
+ selectedCameraId=id;requestedZoom=1f;generation++;overlay.boxes=emptyList();overlay.invalidate();startCamera()
+ }
  private fun cameraReport():String {
  val manager=getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
  return try {
@@ -123,13 +129,15 @@ class MainActivity : ComponentActivity() {
  private fun settings(){
  val panel=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(24,12,24,12) }
  fun toggle(label:String,initial:Boolean,change:(Boolean)->Unit){
- panel.addView(Switch(this).apply { text=label;isChecked=initial;setOnCheckedChangeListener { _,checked -> change(checked) } })
+ panel.addView(Switch(this).apply { text=label;isChecked=initial;setOnCheckedChangeListener { _,checked -> prefs.edit().putBoolean(label,checked).apply();change(checked) } })
  }
  toggle("Road object detection",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
 
  panel.addView(Button(this).apply {text="Camera hardware report";setOnClickListener{
  android.app.AlertDialog.Builder(this@MainActivity).setTitle("Camera capabilities").setMessage(cameraReport()).setPositiveButton("Close",null).show()
  }})
+ panel.addView(Button(this).apply {text="Main rear camera";setOnClickListener{selectLens(null)}})
+ panel.addView(Button(this).apply {text="Ultrawide camera (experimental)";setOnClickListener{selectLens("2")}})
  val zoom=activeCamera?.cameraInfo?.zoomState?.value
  if(zoom!=null){
  val options=listOf(0.5f,1f,3f).filter{it>=zoom.minZoomRatio && it<=zoom.maxZoomRatio}
@@ -184,12 +192,17 @@ class MainActivity : ComponentActivity() {
  private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if(it) startCamera() else status.text="Camera permission required" }
  override fun onCreate(savedInstanceState: Bundle?) {
  super.onCreate(savedInstanceState)
+ visionEnabled=prefs.getBoolean("Road object detection",false)
+ trackingEnabled=prefs.getBoolean("Object tracking IDs",true)
+ showConfidence=prefs.getBoolean("Confidence percentages",true)
+ signalEnabled=prefs.getBoolean("Experimental signal color candidates",false)
+ motionEnabled=prefs.getBoolean("Image size trend (not distance)",false)
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.6 • ROAD LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.7 • ROAD LAB"; textSize=18f }
  root.addView(status)
- speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
+ speed=TextView(this).apply { text="GPS off";textSize=34f;setTextColor(Color.CYAN) }
  root.addView(speed)
  signStatus=TextView(this).apply {text="Speed limit — unknown | Signs —";textSize=16f;setTextColor(Color.rgb(255,205,100))}
  root.addView(signStatus)
@@ -198,10 +211,10 @@ class MainActivity : ComponentActivity() {
  overlay=DetectionOverlay(this)
  val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(this@MainActivity.overlay,FrameLayout.LayoutParams(-1,-1)) }
  root.addView(cameraFrame, LinearLayout.LayoutParams(-1,0,1f))
- vision=TextView(this).apply { text="AI vision off • experimental prototype"; textSize=14f }
+ vision=TextView(this).apply { text=if(visionEnabled)"AI starting • experimental" else "AI vision off • experimental prototype"; textSize=14f }
  root.addView(vision)
 
- record=Button(this).apply { text="Start recording"; isEnabled=false; setOnClickListener { toggleRecording() } }
+ record=Button(this).apply { text="Start recording"; backgroundTintList=android.content.res.ColorStateList.valueOf(Color.rgb(155,45,50));isEnabled=false; setOnClickListener { toggleRecording() } }
  root.addView(record)
  val nav=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
  nav.addView(Button(this).apply { text="Maps";setOnClickListener { launch("geo:0,0") } },LinearLayout.LayoutParams(0,-2,1f))
@@ -223,7 +236,7 @@ class MainActivity : ComponentActivity() {
  if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) preview.post { if(!closing) startCamera() } else preview.postDelayed({ if(!closing) permission.launch(Manifest.permission.CAMERA) },500)
  }
  private fun launch(uri:String) { if(recording!=null){status.text="Stop recording before opening navigation";return}; try { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(uri))) } catch(e:Exception){status.text="Navigation app unavailable"} }
- @OptIn(ExperimentalGetImage::class, TransformExperimental::class)
+ @OptIn(ExperimentalGetImage::class, TransformExperimental::class, androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
  private fun startCamera(){
  record.isEnabled=false;capture=null
  val future=ProcessCameraProvider.getInstance(this)
@@ -247,7 +260,7 @@ class MainActivity : ComponentActivity() {
  }
  val bitmap=frame.toBitmap()
  val rotated=Bitmap.createBitmap(bitmap,0,0,bitmap.width,bitmap.height,Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())},true)
- val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=true }.getOutputTransform(frame)
+ val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=false; isUsingCropRect=true }.getOutputTransform(frame)
  val crop=RectF(frame.cropRect)
  val rotation=Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())}
  val full=RectF(0f,0f,bitmap.width.toFloat(),bitmap.height.toFloat());rotation.mapRect(full);rotation.mapRect(crop);crop.offset(-full.left,-full.top)
@@ -259,7 +272,7 @@ class MainActivity : ComponentActivity() {
  if(c.categoryName() !in roadLabels)return@mapNotNull null
  if(c.categoryName()=="stop sign")signals.add("Possible stop sign")
  if(c.categoryName()=="traffic light" && signalEnabled)signals.add("Signal candidate: "+signalCandidate(rotated,d.boundingBox()))
- RectF(d.boundingBox()).apply{offset(-crop.left,-crop.top)} to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
+ RectF(d.boundingBox()).apply{offset(full.left,full.top);val inverse=Matrix();if(rotation.invert(inverse))inverse.mapRect(this);offset(-frame.cropRect.left.toFloat(),-frame.cropRect.top.toFloat())} to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
  }} finally {input.close()}
  val tracked=trackObjects(detections,now,frameGeneration)
  runOnUiThread {
@@ -277,7 +290,12 @@ class MainActivity : ComponentActivity() {
  }
  val group=UseCaseGroup.Builder().addUseCase(p).addUseCase(video).addUseCase(analysis)
  preview.viewPort?.let { group.setViewPort(it) }
- activeCamera=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group.build())
+ val selector=selectedCameraId?.let { id -> CameraSelector.Builder().requireLensFacing(CameraSelector.LENS_FACING_BACK).addCameraFilter { infos -> infos.filter { androidx.camera.camera2.interop.Camera2CameraInfo.from(it).cameraId==id } }.build() } ?: CameraSelector.DEFAULT_BACK_CAMERA
+ activeCamera=try{provider.bindToLifecycle(this,selector,group.build())}catch(e:Exception){
+ if(selectedCameraId==null)throw e
+ selectedCameraId=null;provider.unbindAll();status.text="Ultrawide unavailable • main camera fallback"
+ provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group.build())
+ }
  activeCamera?.let { cam -> cam.cameraInfo.zoomState.value?.let { z -> cam.cameraControl.setZoomRatio(requestedZoom.coerceIn(z.minZoomRatio,z.maxZoomRatio)) } }
 
  capture=video; record.isEnabled=true
