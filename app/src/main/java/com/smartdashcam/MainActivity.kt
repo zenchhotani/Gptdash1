@@ -1,5 +1,10 @@
 package com.smartdashcam
 import android.Manifest
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import android.os.PowerManager
+
 import android.content.Intent
 import android.content.ContentValues
 import android.content.pm.PackageManager
@@ -44,7 +49,10 @@ class MainActivity : ComponentActivity() {
  private lateinit var overlay: DetectionOverlay
  private lateinit var vision: TextView
  private val worker=Executors.newSingleThreadExecutor()
- private val detector by lazy { ObjectDetection.getClient(ObjectDetectorOptions.Builder().setDetectorMode(ObjectDetectorOptions.STREAM_MODE).enableMultipleObjects().enableClassification().build()) }
+ private var roadDetector:ObjectDetector?=null
+ private val roadLabels=setOf("car","truck","bus","motorcycle","bicycle","person","traffic light","stop sign")
+ private val power by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
+
  @Volatile private var visionEnabled=false
  @Volatile private var sceneEnabled=false
  private var voiceEnabled=false
@@ -56,11 +64,11 @@ class MainActivity : ComponentActivity() {
  fun toggle(label:String,initial:Boolean,change:(Boolean)->Unit){
  panel.addView(Switch(this).apply { text=label;isChecked=initial;setOnCheckedChangeListener { _,checked -> change(checked) } })
  }
- toggle("Experimental object boxes",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
- toggle("Scene labels",sceneEnabled){sceneEnabled=it;generation++}
+ toggle("Road object detection",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
+
  toggle("GPS speed",gpsEnabled){gpsEnabled=it;if(it){if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED) startGps() else gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION))}else{locationManager.removeUpdates(gpsListener);speed.text="GPS off"}}
  toggle("Voice feedback (test only)",voiceEnabled){voiceEnabled=it;if(!it)tts?.stop()}
- panel.addView(TextView(this).apply {text="Unavailable: dedicated vehicle tracking, oncoming traffic, cut-ins, lane departure, distance, traffic signals and AR navigation. No automatic braking or steering."})
+ panel.addView(TextView(this).apply {text="Unavailable: vehicle motion tracking, oncoming traffic, cut-ins, lane departure, distance, traffic signals and AR navigation. No automatic braking or steering."})
  android.app.AlertDialog.Builder(this).setTitle("Feature controls • configure while parked").setView(ScrollView(this).apply{addView(panel)}).setPositiveButton("Close",null).show()
  }
 
@@ -94,7 +102,7 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12) }
- status=TextView(this).apply { text="SMART DASHCAM PRO • EXPERIMENTAL"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.3 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
@@ -138,36 +146,38 @@ class MainActivity : ComponentActivity() {
  val recorder=Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
  val video=VideoCapture.withOutput(recorder)
  provider.unbindAll()
- val analysis=ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+ val analysis=ImageAnalysis.Builder().setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
  analysis.setAnalyzer(worker) { frame ->
  val now=android.os.SystemClock.elapsedRealtime()
- val media=frame.image
- if(closing || !visionEnabled || media==null || now-lastFrame<180){frame.close();return@setAnalyzer}
+ if(closing || !visionEnabled || now-lastFrame<250){frame.close();return@setAnalyzer}
  lastFrame=now
  val frameGeneration=generation
- val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=true }.getOutputTransform(frame)
  try {
- detector.process(InputImage.fromMediaImage(media,frame.imageInfo.rotationDegrees))
- .addOnSuccessListener { objects ->
+ if(power.currentThermalStatus>=PowerManager.THERMAL_STATUS_SEVERE){
+ runOnUiThread {overlay.boxes=emptyList();overlay.invalidate();vision.text="AI paused • phone temperature high"}
+ return@setAnalyzer
+ }
+ val bitmap=frame.toBitmap()
+ val rotated=Bitmap.createBitmap(bitmap,0,0,bitmap.width,bitmap.height,Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())},true)
+ val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=false }.getOutputTransform(frame)
+ val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.55f).setMaxResults(12).build()).also{roadDetector=it}
+ val input=BitmapImageBuilder(rotated).build()
+ val detections=try {model.detect(input).detections().mapNotNull { d ->
+ val c=d.categories().maxByOrNull{it.score()} ?: return@mapNotNull null
+ if(c.categoryName() !in roadLabels)return@mapNotNull null
+ RectF(d.boundingBox()) to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
+ }} finally {input.close()}
+ runOnUiThread {
  if(!closing && visionEnabled && generation==frameGeneration){
  val target=preview.outputTransform
- val boxes=if(target==null) emptyList() else objects.map { obj ->
- val rect=RectF(obj.boundingBox)
- CoordinateTransform(source,target).mapRect(rect)
- rect to (obj.labels.maxByOrNull { it.confidence }?.text ?: "Object")
+ overlay.boxes=if(target==null) emptyList() else detections.map{(r,label)->CoordinateTransform(source,target).mapRect(r);r to label}
+ overlay.invalidate()
+ vision.text="Road objects: "+detections.size+" • experimental vision only"
  }
- overlay.boxes=boxes; overlay.invalidate()
- vision.text="Objects: "+objects.size+" • experimental, no distance or brake alerts"
  }
- }.addOnFailureListener { if(!closing){vision.text="AI detection unavailable";overlay.boxes=emptyList();overlay.invalidate()} }
- .addOnCompleteListener {
- if(closing || !visionEnabled || !sceneEnabled || generation!=frameGeneration){frame.close()} else try {
- labeler.process(InputImage.fromMediaImage(media,frame.imageInfo.rotationDegrees))
- .addOnSuccessListener { labels -> if(!closing && visionEnabled && sceneEnabled && generation==frameGeneration){ val scene=labels.take(3).joinToString(", "){it.text}; vision.text=vision.text.toString()+" | Scene: "+scene } }
- .addOnCompleteListener { frame.close() }
- } catch(e:Exception){frame.close()}
- }
- } catch(e:Exception){frame.close()}
+ } catch(e:Exception){runOnUiThread{if(!closing && visionEnabled){overlay.boxes=emptyList();overlay.invalidate();vision.text="Road AI unavailable: "+e.javaClass.simpleName}}}
+ finally {frame.close()}
+
  }
  val group=UseCaseGroup.Builder().addUseCase(p).addUseCase(video).addUseCase(analysis)
  preview.viewPort?.let { group.setViewPort(it) }
@@ -189,7 +199,7 @@ class MainActivity : ComponentActivity() {
  }
  }
  }
- override fun onDestroy(){closing=true; locationManager.removeUpdates(gpsListener); tts?.shutdown(); worker.shutdown(); detector.close(); labeler.close(); super.onDestroy()}
+ override fun onDestroy(){closing=true; locationManager.removeUpdates(gpsListener); tts?.shutdown(); worker.execute {roadDetector?.close()}; worker.shutdown(); labeler.close(); super.onDestroy()}
  override fun onStart(){super.onStart();if(::speed.isInitialized) startGps()}
  override fun onStop(){locationManager.removeUpdates(gpsListener);recording?.stop(); recording=null; super.onStop() }
 }
