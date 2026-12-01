@@ -86,6 +86,20 @@ class MainActivity : ComponentActivity() {
  tracks=updated+available
  return result
  }
+ private var activeCamera:Camera?=null
+ private var requestedZoom=1f
+ private fun cameraReport():String {
+ val manager=getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+ return try {
+ val rear=manager.cameraIdList.mapNotNull { id ->
+ val c=manager.getCameraCharacteristics(id)
+ if(c.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING)!=android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK) null
+ else "Rear "+id+": "+(c.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString() ?: "?")+" mm; physical IDs "+c.physicalCameraIds.joinToString()
+ }
+ val concurrent=if(android.os.Build.VERSION.SDK_INT>=30) manager.concurrentCameraIds.joinToString() else "Unavailable"
+ rear.joinToString("\n")+"\nConcurrent logical camera sets: "+concurrent+"\nPhysical lens concurrency is not verified."
+ }catch(e:Exception){"Camera capability query unavailable"}
+ }
  private var quality=Quality.HD
  @Volatile private var motionEnabled=false
  private var lastFrame=0L
@@ -97,6 +111,18 @@ class MainActivity : ComponentActivity() {
  }
  toggle("Road object detection",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
 
+ panel.addView(Button(this).apply {text="Camera hardware report";setOnClickListener{
+ android.app.AlertDialog.Builder(this@MainActivity).setTitle("Camera capabilities").setMessage(cameraReport()).setPositiveButton("Close",null).show()
+ }})
+ val zoom=activeCamera?.cameraInfo?.zoomState?.value
+ if(zoom!=null){
+ val options=listOf(0.5f,1f,3f).filter{it>=zoom.minZoomRatio && it<=zoom.maxZoomRatio}
+ options.forEach { ratio -> panel.addView(Button(this).apply {text="Camera zoom "+ratio+"x";setOnClickListener{
+ requestedZoom=ratio
+ activeCamera?.cameraControl?.setZoomRatio(ratio)
+ generation++
+ }}) }
+ }
  toggle("Object tracking IDs",trackingEnabled){trackingEnabled=it;generation++}
  toggle("Image size trend (not distance)",motionEnabled){motionEnabled=it;generation++}
  panel.addView(Button(this).apply {text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p";setOnClickListener{
@@ -143,7 +169,7 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.4 • ROAD LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.5 • CAMERA LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
@@ -227,7 +253,8 @@ class MainActivity : ComponentActivity() {
  }
  val group=UseCaseGroup.Builder().addUseCase(p).addUseCase(video).addUseCase(analysis)
  preview.viewPort?.let { group.setViewPort(it) }
- provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group.build())
+ activeCamera=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,group.build())
+ activeCamera?.let { cam -> cam.cameraInfo.zoomState.value?.let { z -> cam.cameraControl.setZoomRatio(requestedZoom.coerceIn(z.minZoomRatio,z.maxZoomRatio)) } }
 
  capture=video; record.isEnabled=true
  } catch(e:Exception){status.text="Camera unavailable: "+e.message}
