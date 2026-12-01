@@ -103,6 +103,8 @@ class MainActivity : ComponentActivity() {
  return if(ranked[0].second>=8 && ranked[0].second>ranked[1].second*2) ranked[0].first else "unknown"
  }
  private var activeCamera:androidx.camera.core.Camera?=null
+ @Volatile private var diagnostic=false
+ @Volatile private var threshold=0.55f
  private var requestedZoom=1f
  private var selectedCameraId:String?=null
  private val prefs by lazy {getSharedPreferences("road_settings",Context.MODE_PRIVATE)}
@@ -149,6 +151,13 @@ class MainActivity : ComponentActivity() {
  }}) }
  }
  toggle("Experimental signal color candidates",signalEnabled){signalEnabled=it;generation++;signStatus.text="Signs • awaiting detection"}
+ toggle("Raw AI frame diagnostic",diagnostic){diagnostic=it;generation++;overlay.debugFrame=null;overlay.invalidate()}
+ panel.addView(TextView(this).apply{text="Detection confidence threshold"})
+ panel.addView(SeekBar(this).apply{max=40;progress=((threshold-0.35f)*100).toInt().coerceIn(0,40);setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
+ override fun onProgressChanged(bar:SeekBar?,value:Int,fromUser:Boolean){threshold=0.35f+value/100f;generation++}
+ override fun onStartTrackingTouch(bar:SeekBar?){}
+ override fun onStopTrackingTouch(bar:SeekBar?){}
+ })})
  toggle("Object tracking IDs",trackingEnabled){trackingEnabled=it;generation++}
  toggle("Image size trend (not distance)",motionEnabled){motionEnabled=it;generation++}
  panel.addView(Button(this).apply {text="Recording quality: "+if(quality==Quality.FHD)"1080p" else "720p";setOnClickListener{
@@ -200,7 +209,7 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12);setBackgroundColor(Color.rgb(15,22,30)) }
- status=TextView(this).apply { text="SMART DASHCAM PRO 0.7 • ROAD LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO 0.7.1 • ROAD LAB"; textSize=18f }
  root.addView(status)
  speed=TextView(this).apply { text="GPS off";textSize=34f;setTextColor(Color.CYAN) }
  root.addView(speed)
@@ -260,25 +269,30 @@ class MainActivity : ComponentActivity() {
  }
  val bitmap=frame.toBitmap()
  val rotated=Bitmap.createBitmap(bitmap,0,0,bitmap.width,bitmap.height,Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())},true)
- val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=false; isUsingCropRect=true }.getOutputTransform(frame)
+ val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=false; isUsingCropRect=false }.getOutputTransform(frame)
  val crop=RectF(frame.cropRect)
  val rotation=Matrix().apply{postRotate(frame.imageInfo.rotationDegrees.toFloat())}
  val full=RectF(0f,0f,bitmap.width.toFloat(),bitmap.height.toFloat());rotation.mapRect(full);rotation.mapRect(crop);crop.offset(-full.left,-full.top)
- val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.55f).setMaxResults(12).build()).also{roadDetector=it}
+ val model=roadDetector ?: ObjectDetector.createFromOptions(this,ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath("road.tflite").build()).setScoreThreshold(0.35f).setMaxResults(12).build()).also{roadDetector=it}
  val input=BitmapImageBuilder(rotated).build()
  val signals=mutableListOf<String>()
  val detections=try {model.detect(input).detections().mapNotNull { d ->
  val c=d.categories().maxByOrNull{it.score()} ?: return@mapNotNull null
- if(c.categoryName() !in roadLabels)return@mapNotNull null
+ if(c.score()<threshold || c.categoryName() !in roadLabels)return@mapNotNull null
  if(c.categoryName()=="stop sign")signals.add("Possible stop sign")
  if(c.categoryName()=="traffic light" && signalEnabled)signals.add("Signal candidate: "+signalCandidate(rotated,d.boundingBox()))
- RectF(d.boundingBox()).apply{offset(full.left,full.top);val inverse=Matrix();if(rotation.invert(inverse))inverse.mapRect(this);offset(-frame.cropRect.left.toFloat(),-frame.cropRect.top.toFloat())} to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
+ RectF(d.boundingBox()) to (c.categoryName()+" "+(c.score()*100).toInt()+"%")
  }} finally {input.close()}
  val tracked=trackObjects(detections,now,frameGeneration)
  runOnUiThread {
  if(!closing && visionEnabled && generation==frameGeneration){
  val target=preview.outputTransform
- overlay.boxes=if(target==null) emptyList() else tracked.map{(r,label)->CoordinateTransform(source,target).mapRect(r);r to label}
+ overlay.debugFrame=if(diagnostic)rotated else null
+ overlay.boxes=if(diagnostic)tracked else if(target==null) emptyList() else tracked.map{(r,label)->
+ val mapped=RectF(r);mapped.offset(full.left,full.top)
+ val inverse=Matrix();if(rotation.invert(inverse))inverse.mapRect(mapped)
+ CoordinateTransform(source,target).mapRect(mapped);mapped to label
+ }
  overlay.invalidate()
  signStatus.text="Speed limit — unknown | "+(signals.distinct().joinToString(" • ").ifEmpty{"No sign candidate"})
  vision.text="Road objects: "+detections.size+" • experimental vision only"
@@ -321,6 +335,7 @@ class MainActivity : ComponentActivity() {
 
 class DetectionOverlay(context:Context): View(context){
  var boxes:List<Pair<RectF,String>> = emptyList()
+ var debugFrame:Bitmap?=null
  private val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=Color.CYAN; strokeWidth=4f; textSize=30f }
- override fun onDraw(canvas:Canvas){super.onDraw(canvas); for((rect,label) in boxes){pen.style=Paint.Style.STROKE;canvas.drawRect(rect,pen);pen.style=Paint.Style.FILL;canvas.drawText(label,rect.left, (rect.top-8).coerceAtLeast(32f),pen)}}
+ override fun onDraw(canvas:Canvas){super.onDraw(canvas); val debug=debugFrame;canvas.save();if(debug!=null){canvas.drawColor(Color.BLACK);val scale=minOf(width.toFloat()/debug.width,height.toFloat()/debug.height);canvas.translate((width-debug.width*scale)/2,(height-debug.height*scale)/2);canvas.scale(scale,scale);canvas.drawBitmap(debug,0f,0f,null)}; for((rect,label) in boxes){pen.style=Paint.Style.STROKE;canvas.drawRect(rect,pen);pen.style=Paint.Style.FILL;canvas.drawText(label,rect.left, (rect.top-8).coerceAtLeast(32f),pen)};canvas.restore()}
 }
