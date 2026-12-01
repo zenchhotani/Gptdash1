@@ -101,7 +101,7 @@ class MainActivity : ComponentActivity() {
 
  preview=PreviewView(this)
  overlay=DetectionOverlay(this)
- val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(overlay,FrameLayout.LayoutParams(-1,-1)) }
+ val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(this@MainActivity.overlay,FrameLayout.LayoutParams(-1,-1)) }
  root.addView(cameraFrame, LinearLayout.LayoutParams(-1,0,1f))
  vision=TextView(this).apply { text="AI vision off • experimental prototype"; textSize=14f }
  root.addView(vision)
