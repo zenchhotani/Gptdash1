@@ -45,7 +45,25 @@ class MainActivity : ComponentActivity() {
  private lateinit var vision: TextView
  private val worker=Executors.newSingleThreadExecutor()
  private val detector by lazy { ObjectDetection.getClient(ObjectDetectorOptions.Builder().setDetectorMode(ObjectDetectorOptions.STREAM_MODE).enableMultipleObjects().enableClassification().build()) }
+ @Volatile private var visionEnabled=false
+ @Volatile private var sceneEnabled=false
+ private var voiceEnabled=false
+ private var gpsEnabled=false
  private var lastFrame=0L
+ @Volatile private var generation=0
+ private fun settings(){
+ val panel=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(24,12,24,12) }
+ fun toggle(label:String,initial:Boolean,change:(Boolean)->Unit){
+ panel.addView(Switch(this).apply { text=label;isChecked=initial;setOnCheckedChangeListener { _,checked -> change(checked) } })
+ }
+ toggle("Experimental object boxes",visionEnabled){ visionEnabled=it;generation++;overlay.boxes=emptyList();overlay.invalidate();vision.text=if(it) "Vision starting • not a driving aid" else "AI vision off" }
+ toggle("Scene labels",sceneEnabled){sceneEnabled=it;generation++}
+ toggle("GPS speed",gpsEnabled){gpsEnabled=it;if(it){if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED) startGps() else gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION))}else{locationManager.removeUpdates(gpsListener);speed.text="GPS off"}}
+ toggle("Voice feedback (test only)",voiceEnabled){voiceEnabled=it;if(!it)tts?.stop()}
+ panel.addView(TextView(this).apply {text="Unavailable: dedicated vehicle tracking, oncoming traffic, cut-ins, lane departure, distance, traffic signals and AR navigation. No automatic braking or steering."})
+ android.app.AlertDialog.Builder(this).setTitle("Feature controls • configure while parked").setView(ScrollView(this).apply{addView(panel)}).setPositiveButton("Close",null).show()
+ }
+
  @Volatile private var closing=false
  private lateinit var speed:TextView
  private var tts:TextToSpeech?=null
@@ -60,6 +78,7 @@ class MainActivity : ComponentActivity() {
  }
  private val gpsPermission=registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ startGps() }
  private fun startGps(){
+ if(!gpsEnabled)return
  if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED){speed.text="GPS • precise location not granted";return}
  try { locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER,1000L,0f,gpsListener);speed.text="GPS • acquiring signal" } catch(e:Exception){speed.text="GPS unavailable"}
  }
@@ -75,16 +94,16 @@ class MainActivity : ComponentActivity() {
  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
  tts=TextToSpeech(this){ result -> speechReady=result==TextToSpeech.SUCCESS; if(speechReady) tts?.language=Locale.US }
  val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(16,12,16,12) }
- status=TextView(this).apply { text="SMART DASHCAM • AI VISION LAB"; textSize=18f }
+ status=TextView(this).apply { text="SMART DASHCAM PRO • EXPERIMENTAL"; textSize=18f }
  root.addView(status)
- speed=TextView(this).apply { text="GPS • waiting";textSize=24f;setTextColor(Color.CYAN) }
+ speed=TextView(this).apply { text="GPS off";textSize=24f;setTextColor(Color.CYAN) }
  root.addView(speed)
 
  preview=PreviewView(this)
  overlay=DetectionOverlay(this)
  val cameraFrame=FrameLayout(this).apply { addView(preview,FrameLayout.LayoutParams(-1,-1)); addView(overlay,FrameLayout.LayoutParams(-1,-1)) }
  root.addView(cameraFrame, LinearLayout.LayoutParams(-1,0,1f))
- vision=TextView(this).apply { text="Experimental object detection • not a driving aid"; textSize=14f }
+ vision=TextView(this).apply { text="AI vision off • experimental prototype"; textSize=14f }
  root.addView(vision)
 
  record=Button(this).apply { text="Start recording"; isEnabled=false; setOnClickListener { toggleRecording() } }
@@ -94,7 +113,8 @@ class MainActivity : ComponentActivity() {
  nav.addView(Button(this).apply { text="Waze";setOnClickListener { launch("https://waze.com/ul") } },LinearLayout.LayoutParams(0,-2,1f))
  nav.addView(Button(this).apply { text="Playback";setOnClickListener { val uri=lastVideo; if(uri==null) status.text="Record a clip first" else try{startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))}catch(e:Exception){status.text="Open saved clip in Gallery"} } },LinearLayout.LayoutParams(0,-2,1f))
  root.addView(nav)
- root.addView(Button(this).apply { text="Test voice";setOnClickListener { if(speechReady) tts?.speak("Smart dashcam voice test. Experimental vision only.",TextToSpeech.QUEUE_FLUSH,null,"test") else status.text="Voice engine unavailable" } })
+ root.addView(Button(this).apply { text="Feature controls";setOnClickListener { settings() } })
+ root.addView(Button(this).apply { text="Test voice";setOnClickListener { if(voiceEnabled && speechReady) tts?.speak("Smart dashcam voice test. Experimental vision only.",TextToSpeech.QUEUE_FLUSH,null,"test") else status.text="Voice engine unavailable" } })
 
  setContentView(root)
  ViewCompat.setOnApplyWindowInsetsListener(root) { v, ins ->
@@ -102,7 +122,7 @@ class MainActivity : ComponentActivity() {
  v.setPadding(16+bars.left,12+bars.top,16+bars.right,12+bars.bottom); ins
  }
  ViewCompat.requestApplyInsets(root)
- if(ContextCompat.checkSelfPermission(this,Manifest.permission.ACCESS_FINE_LOCATION)!=PackageManager.PERMISSION_GRANTED) gpsPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION)) else startGps()
+
 
 
  if(ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) startCamera() else preview.postDelayed({ if(!closing) permission.launch(Manifest.permission.CAMERA) },500)
@@ -122,13 +142,14 @@ class MainActivity : ComponentActivity() {
  analysis.setAnalyzer(worker) { frame ->
  val now=android.os.SystemClock.elapsedRealtime()
  val media=frame.image
- if(closing || media==null || now-lastFrame<180){frame.close();return@setAnalyzer}
+ if(closing || !visionEnabled || media==null || now-lastFrame<180){frame.close();return@setAnalyzer}
  lastFrame=now
+ val frameGeneration=generation
  val source=ImageProxyTransformFactory().apply { isUsingRotationDegrees=true; isUsingCropRect=true }.getOutputTransform(frame)
  try {
  detector.process(InputImage.fromMediaImage(media,frame.imageInfo.rotationDegrees))
  .addOnSuccessListener { objects ->
- if(!closing){
+ if(!closing && visionEnabled && generation==frameGeneration){
  val target=preview.outputTransform
  val boxes=if(target==null) emptyList() else objects.map { obj ->
  val rect=RectF(obj.boundingBox)
@@ -140,9 +161,9 @@ class MainActivity : ComponentActivity() {
  }
  }.addOnFailureListener { if(!closing){vision.text="AI detection unavailable";overlay.boxes=emptyList();overlay.invalidate()} }
  .addOnCompleteListener {
- if(closing){frame.close()} else try {
+ if(closing || !visionEnabled || !sceneEnabled || generation!=frameGeneration){frame.close()} else try {
  labeler.process(InputImage.fromMediaImage(media,frame.imageInfo.rotationDegrees))
- .addOnSuccessListener { labels -> if(!closing){ val scene=labels.take(3).joinToString(", "){it.text}; vision.text=vision.text.toString()+" | Scene: "+scene } }
+ .addOnSuccessListener { labels -> if(!closing && visionEnabled && sceneEnabled && generation==frameGeneration){ val scene=labels.take(3).joinToString(", "){it.text}; vision.text=vision.text.toString()+" | Scene: "+scene } }
  .addOnCompleteListener { frame.close() }
  } catch(e:Exception){frame.close()}
  }
